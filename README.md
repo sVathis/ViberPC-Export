@@ -231,15 +231,21 @@ python viber.py open --method all      # older versions: open a copy with the ke
 python viber.py schema                 # if the schema changed in a new version
 python viber.py survey                 # tables, columns, codes and Info keys - no data
 python viber.py survey --calls         # your calls with date, time and codes - read locally
+python viber.py survey --calls --details   # ... plus EventID, ChatID, chat name, ms timestamp
 ```
 
 `survey` prints only table and column names, counts, small integer codes, flag bits and
 JSON key names with value types: no text, names, numbers, ids, tokens, timestamps or
 paths, so its output can be shared to report how your Viber version stores things.
-`survey --calls` is different: it lists every call-like message (Viber message types 72
-and 80) with its **local date and time** and its codes (direction, `call_status`,
-`call_type`, `initiator`, status, flag bits, whether it has a duration), so you can find
-each call in Viber and see what it shows. It is for you to read; don't paste it anywhere.
+`survey --calls` is different: it lists every call-like record with its **local date and
+time**, so you can find each call in Viber and see what it shows. Two kinds are listed:
+messages of Viber types 72 and 80 (`message`), and the events the JSON export already
+treats as calls (`call-event`: `Events.Type` 1 with no message row). Each line gives the
+codes exactly as stored: `Events.Type`, the message type, `Direction`, `CallType`,
+`Info.desktop_info` `call_status` / `call_type` / `initiator`, `MessageStatus`,
+`MessageFlag` and `ClientFlag` (value and set bits) and `Duration`; `n/a` means your
+Viber version has no such column. `--details` adds the event and chat ids, the chat's
+name and the millisecond timestamp. It is for you to read; don't paste it anywhere.
 
 ## 🔄 What if I close or update Viber?
 

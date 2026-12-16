@@ -89,7 +89,9 @@ def cmd_schema(a):
 
 def cmd_survey(a):
     from viberkit import survey
-    survey.run(db=a.db, list_calls=a.calls)
+    if a.details and not a.calls:
+        raise SystemExit("[X] --details only applies to --calls")
+    survey.run(db=a.db, list_calls=a.calls, details=a.details)
 
 
 def cmd_doctor(a):
@@ -171,8 +173,11 @@ def main():
     s = sub.add_parser("survey", help="print the export's structure only (safe to paste)")
     s.add_argument("--db", default=None, help="path to a clean .db (default export/viber_export.db)")
     s.add_argument("--calls", action="store_true",
-                   help="instead, list each call-like message (types 72, 80) with its local date, "
-                        "time and codes, to look up in Viber; read it locally, do not paste it")
+                   help="instead, list each call-like record (message types 72, 80 and call events) "
+                        "with its local date, time and codes, to look up in Viber; read it locally, "
+                        "do not paste it")
+    s.add_argument("--details", action="store_true",
+                   help="with --calls: also print EventID, ChatID, the chat's name and the ms timestamp")
     s.set_defaults(func=cmd_survey)
 
     s = sub.add_parser("doctor", help="environment check")
