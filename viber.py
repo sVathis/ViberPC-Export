@@ -16,6 +16,7 @@ Methods (from recommended to auxiliary):
   open     Offline: open a COPY of the DB with SQLCipher (works on older versions).
   schema   Print the schema (CREATE TABLE) from memory - useful if the version changes.
   doctor   Environment check (Viber, .env, dependencies).
+  survey   Print what the export holds, structure only (safe to paste in an issue).
 
 All outputs go to  export/  (which is NOT committed). Examples:
   python viber.py all
@@ -83,6 +84,11 @@ def cmd_open(a):
 def cmd_schema(a):
     from viberkit import frida_schema
     frida_schema.run()
+
+
+def cmd_survey(a):
+    from viberkit import survey
+    survey.run(db=a.db)
 
 
 def cmd_doctor(a):
@@ -160,6 +166,10 @@ def main():
 
     s = sub.add_parser("schema", help="print the schema from memory")
     s.set_defaults(func=cmd_schema)
+
+    s = sub.add_parser("survey", help="print the export's structure only (safe to paste)")
+    s.add_argument("--db", default=None, help="path to a clean .db (default export/viber_export.db)")
+    s.set_defaults(func=cmd_survey)
 
     s = sub.add_parser("doctor", help="environment check")
     s.set_defaults(func=cmd_doctor)

@@ -201,6 +201,35 @@ def _message(row, refs, selfids, media, edited_ids):
     return msg
 
 
+def token_index(rows):
+    """Events.Token -> EventID of the first row (in display order) with that token.
+
+    Info.quote.token / Info.edit.token are the Events.Token of the target event.
+    """
+    token_ids = {}
+    for r in rows:
+        if r["token"]:
+            token_ids.setdefault(r["token"], r["EventID"])
+    return token_ids
+
+
+def edit_redirects(history, token_ids):
+    """Which edit-history records are dropped: return (redirect, edited ids).
+
+    history maps the EventID of every edit-history record to its
+    enrich.edit_history_token(). A record is dropped when the message it edits
+    is another row that is not itself such a record; redirect maps the dropped
+    record's EventID to that message, and edited is the set of those messages.
+    """
+    redirect, edited = {}, set()
+    for eid, tok in history.items():
+        target = token_ids.get(tok)
+        if target is not None and target != eid and target not in history:
+            redirect[eid] = target
+            edited.add(target)
+    return redirect, edited
+
+
 def _conversation_rows(rows, token_ids):
     """Drop what is not a chat message; return (rows, edited ids, redirect).
 
@@ -212,12 +241,7 @@ def _conversation_rows(rows, token_ids):
     """
     history = {r["EventID"]: enrich.edit_history_token(r) for r in rows}
     history = {eid: tok for eid, tok in history.items() if tok}
-    redirect, edited = {}, set()
-    for eid, tok in history.items():
-        target = token_ids.get(tok)
-        if target is not None and target != eid and target not in history:
-            redirect[eid] = target
-            edited.add(target)
+    redirect, edited = edit_redirects(history, token_ids)
     kept = [r for r in rows
             if r["EventID"] not in redirect
             and (r["Type"] is not None or r["etype"] in CALL_EVENT_TYPES)]
@@ -249,11 +273,7 @@ def build(model, media=None, exported_at=None):
     exported_at = exported_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = [dict(r) for r in model.events(include_empty=True)]
 
-    # Info.quote.token / Info.edit.token are the Events.Token of the target event.
-    token_ids = {}
-    for r in rows:
-        if r["token"]:
-            token_ids.setdefault(r["token"], r["EventID"])
+    token_ids = token_index(rows)
     rows, edited_ids, redirect = _conversation_rows(rows, token_ids)
     refs = _references(rows, token_ids, redirect)
 
