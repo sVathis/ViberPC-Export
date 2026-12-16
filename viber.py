@@ -17,6 +17,7 @@ Methods (from recommended to auxiliary):
   schema   Print the schema (CREATE TABLE) from memory - useful if the version changes.
   doctor   Environment check (Viber, .env, dependencies).
   survey   Print what the export holds, structure only (safe to paste in an issue).
+           --calls lists call-like messages with date, time and codes (read locally only).
 
 All outputs go to  export/  (which is NOT committed). Examples:
   python viber.py all
@@ -88,7 +89,9 @@ def cmd_schema(a):
 
 def cmd_survey(a):
     from viberkit import survey
-    survey.run(db=a.db)
+    if a.details and not a.calls:
+        raise SystemExit("[X] --details only applies to --calls")
+    survey.run(db=a.db, list_calls=a.calls, details=a.details)
 
 
 def cmd_doctor(a):
@@ -169,6 +172,12 @@ def main():
 
     s = sub.add_parser("survey", help="print the export's structure only (safe to paste)")
     s.add_argument("--db", default=None, help="path to a clean .db (default export/viber_export.db)")
+    s.add_argument("--calls", action="store_true",
+                   help="instead, list each call-like record (message types 72, 80 and call events) "
+                        "with its local date, time and codes, to look up in Viber; read it locally, "
+                        "do not paste it")
+    s.add_argument("--details", action="store_true",
+                   help="with --calls: also print EventID, ChatID, the chat's name and the ms timestamp")
     s.set_defaults(func=cmd_survey)
 
     s = sub.add_parser("doctor", help="environment check")

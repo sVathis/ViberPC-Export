@@ -63,6 +63,11 @@ PROFILED = (CALL, PLACEHOLDER, NO_MESSAGE)
 # The fields of the joint distribution: a label and the column it is read from.
 JOINT_FIELDS = ("Events.Type", "Messages.Type", "Direction", "CallType", "ClientFlag",
                 "Duration", "Info")
+# Message types `survey --calls` lists. The survey of a real 29.5+ database found
+# these two among the '[system message]' rows; type 80 carries
+# Info.desktop_info.call_status / call_type. What each code means is not yet
+# established: the listing exists to find out, by looking the calls up in Viber.
+CALL_LISTING_TYPES = (72, 80)
 
 
 def _is_int(value):
@@ -352,12 +357,138 @@ def survey(con, emit=print):
         profile.emit(emit)
 
 
-def run(db=None):
+def _expr(have, name, aliases=("m", "e")):
+    """SQL for a column that may be in Messages (m) and/or Events (e): the first
+    non-NULL of those that exist (COALESCE, as _pick() does), or None when no
+    candidate column exists (printed as n/a, unlike a NULL value)."""
+    found = [f'{a}."{name}"' for a in aliases if name in have[a]]
+    if not found:
+        return None
+    return found[0] if len(found) == 1 else f"COALESCE({', '.join(found)})"
+
+
+def _info_value(info, key):
+    """An Info code for the listing: the integer or true/false itself, '-' when
+    absent, or only the type of anything else (text is never printed)."""
+    sub = info.get("desktop_info")
+    if isinstance(sub, dict) and key in sub:
+        value = sub[key]
+    elif key in info:
+        value = info[key]
+    else:
+        return "-"
+    if isinstance(value, bool):
+        return str(value).lower()
+    if _is_int(value):
+        return str(value)
+    return _json_type(value).split(":")[0]
+
+
+def _value(value):
+    """A column value for the listing: a number as it is, else NULL / a type."""
+    if value is None:
+        return "NULL"
+    if _is_int(value) or isinstance(value, float):
+        return str(value)
+    return code(value)          # text / '' / blob: never the content
+
+
+def _flag(value):
+    """A flag value with its set bits: "4352 (bits 8,12)", "0 (bits -)"."""
+    if not _is_int(value) or value < 0:
+        return _value(value)
+    bits = ",".join(str(b) for b in range(value.bit_length()) if value >> b & 1)
+    return f"{value} (bits {bits or '-'})"
+
+
+# Fields of each listing line: label, column name, where it may be, how it is shown.
+LISTING_FIELDS = (
+    ("Events.Type", "Type", ("e",), _value),
+    ("MessageType", None, (), _value),           # Messages.Type / Events.MessageType
+    ("Direction", "Direction", ("e",), _value),
+    ("CallType", "CallType", ("m", "e"), _value),
+    ("MessageStatus", "MessageStatus", ("m", "e"), _value),
+    ("MessageFlag", "MessageFlag", ("m", "e"), _flag),
+    ("ClientFlag", "ClientFlag", ("m", "e"), _flag),
+    ("Duration", "Duration", ("m", "e"), _value),
+)
+INFO_KEYS = ("call_status", "call_type", "initiator")
+
+
+def calls(con, emit=print, details=False):
+    """List every call-like record in order, one line each: an index, the local
+    date and time, which kind of record it is, and its codes.
+
+    Two kinds are listed: messages of a type in CALL_LISTING_TYPES ("message"),
+    and the events the JSON export already exports as calls - Events.Type in
+    build_json.CALL_EVENT_TYPES with no message row ("call-event"), useful to
+    compare against. Codes are shown exactly (flags with their set bits,
+    durations as stored); Events.CallType and Info.desktop_info.call_type are
+    separate columns. No text, name, number, id, token or path is printed;
+    with details, each line also gets the EventID, ChatID, the conversation's
+    name and the millisecond timestamp, to find the record in Viber, the
+    database or a viewer. For the owner to read locally: it is not for pasting.
+    """
+    ev = {r[1] for r in con.execute("PRAGMA main.table_info(Events)")}
+    msg = {r[1] for r in con.execute("PRAGMA main.table_info(Messages)")}
+    have = {"e": ev, "m": msg}
+    if msg:      # pre-29.5: message columns in a Messages table
+        source, mtype, has_msg = ("Events e LEFT JOIN main.Messages m ON m.EventID=e.EventID",
+                                  "m.Type", "m.EventID IS NOT NULL")
+    elif "MessageType" in ev:
+        source, mtype, has_msg = "Events e", "e.MessageType", "e.MessageType IS NOT NULL"
+    else:
+        source, mtype, has_msg = "Events e", None, "0"
+    model = Model(con) if details else None
+
+    exprs = {label: (mtype if column is None else _expr(have, column, aliases))
+             for label, column, aliases, _ in LISTING_FIELDS}
+    info = _expr(have, "Info")
+    where = []
+    if mtype:
+        where.append(f"({has_msg} AND {mtype} IN ({','.join(map(str, CALL_LISTING_TYPES))}))")
+    if exprs["Events.Type"]:
+        call_types = ",".join(map(str, build_json.CALL_EVENT_TYPES))
+        where.append(f"(NOT ({has_msg}) AND {exprs['Events.Type']} IN ({call_types}))")
+    if not where:
+        emit("(no message type and no event type column)")
+        return
+    select = [f"CASE WHEN {has_msg} THEN 'message' ELSE 'call-event' END", "e.TimeStamp",
+              "e.EventID", "e.ChatID", "e.ContactID", info or "NULL"]
+    select += [e or "NULL" for e in exprs.values()]
+    order = "e.TimeStamp, e.SortOrder, e.EventID" if "SortOrder" in ev else "e.TimeStamp, e.EventID"
+    query = f"SELECT {', '.join(select)} FROM {source} WHERE {' OR '.join(where)} ORDER BY {order}"
+
+    n = 0
+    for n, row in enumerate(con.execute(query), 1):
+        kind, ts, event_id, chat, contact, raw_info, *values = row
+        parsed = enrich.parse_info(raw_info)
+        parts = [f"#{n} {Model.fmt(ts)}  {kind}"]
+        for (label, _, _, fmt), value in zip(LISTING_FIELDS, values):
+            parts.append(f"{label}={'n/a' if exprs[label] is None else fmt(value)}")
+            if label == "CallType":       # the Info codes, next to (not merged with) CallType
+                parts += [f"info.{key}={_info_value(parsed, key) if info else 'n/a'}"
+                          for key in INFO_KEYS]
+        if details:
+            name = model.resolve(chat, contact, values[2])[1]
+            parts.append(f"| EventID={event_id} ChatID={chat} ts={ts} chat={json.dumps(name, ensure_ascii=False)}")
+        emit(" ".join(parts))
+    if not n:
+        emit("(no call-like records)")
+
+
+def run(db=None, list_calls=False, details=False):
     db = require_db(db)
     con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
     try:
-        print("# viberpc-export survey: structure only (no text, names, numbers, ids,")
-        print("# tokens, timestamps or paths). Safe to paste.")
-        survey(con)
+        if list_calls:
+            print("# viberpc-export survey --calls: dates and times of your calls, with their codes"
+                  + (" and, with --details, ids and chat names." if details else "."))
+            print("# Read it locally to look the calls up in Viber; do NOT paste it anywhere.")
+            calls(con, details=details)
+        else:
+            print("# viberpc-export survey: structure only (no text, names, numbers, ids,")
+            print("# tokens, timestamps or paths). Safe to paste.")
+            survey(con)
     finally:
         con.close()

@@ -1,8 +1,10 @@
 """The survey must describe structure and never print the data itself. Synthetic data only."""
+import argparse
 import inspect
 import json
 import sqlite3
 
+import viber
 from viberkit import config, survey
 from viberkit.model import Model
 
@@ -176,3 +178,114 @@ def test_nothing_private_is_printed(monkeypatch):
     for line in id_lines:
         assert "7=" not in line and "12=" not in line, line
         assert ">0=" in line, line
+
+
+# ---- survey --calls: one line per call-like record, codes only -----------------------
+
+CALLS_INFO = json.dumps({"desktop_info": {"call_status": 9, "call_type": 1, "initiator": False,
+                                          "hasForwardIndication": False, "peer": "+15550009999"}})
+NEW_CALLS = ("INSERT INTO Events (EventID, TimeStamp, Direction, Type, ChatID, ContactID, Token, "
+             "MessageType, Body, Duration, Info, CallType, MessageStatus, MessageFlag) "
+             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
+NEW_STATUS = ("ALTER TABLE Events ADD COLUMN MessageStatus INTEGER",
+              "ALTER TABLE Events ADD COLUMN MessageFlag INTEGER")
+
+
+def _calls_out(script, rows, monkeypatch, alter=(), details=False):
+    con = _connect(script, [], monkeypatch)
+    for sql in alter:
+        con.execute(sql)
+    for sql, args in rows:
+        con.execute(sql, args)
+    lines = []
+    survey.calls(con, emit=lines.append, details=details)
+    return lines
+
+
+def test_calls_new_layout_all_fields_and_call_events(monkeypatch):
+    lines = _calls_out(NEW, [
+        (NEW_CALLS, (3, 1700000300000, 1, 0, 12, 7, 987654323, 72, None, 5000, None, None, 129, 4096)),
+        (NEW_CALLS, (1, 1700000100000, 0, 0, 12, 7, 987654321, 80, None, 0, CALLS_INFO, 2, None, 0)),
+        (NEW_CALLS, (2, 1700000200000, 1, 1, 12, 7, 987654322, None, None, 65000, None, 3, None, None)),
+        (NEW_CALLS, (4, 1700000400000, 1, 0, 12, 7, 987654324, 1, "hello secret", 0, None, None, 2, 0)),
+    ], monkeypatch, alter=NEW_STATUS)
+    assert lines == [
+        f"#1 {Model.fmt(1700000100000)}  message Events.Type=0 MessageType=80 Direction=0 CallType=2 "
+        "info.call_status=9 info.call_type=1 info.initiator=false MessageStatus=NULL "
+        "MessageFlag=0 (bits -) ClientFlag=n/a Duration=0",
+        f"#2 {Model.fmt(1700000200000)}  call-event Events.Type=1 MessageType=NULL Direction=1 CallType=3 "
+        "info.call_status=- info.call_type=- info.initiator=- MessageStatus=NULL "
+        "MessageFlag=NULL ClientFlag=n/a Duration=65000",
+        f"#3 {Model.fmt(1700000300000)}  message Events.Type=0 MessageType=72 Direction=1 CallType=NULL "
+        "info.call_status=- info.call_type=- info.initiator=- MessageStatus=129 "
+        "MessageFlag=4096 (bits 12) ClientFlag=n/a Duration=5000",
+    ]
+
+
+def test_calls_old_layout(monkeypatch):
+    lines = _calls_out(OLD, OLD_ROWS + [
+        (EV, (110, 1700000400000, 0, 0, 12, 7, 987654330, 0)),
+        (MSG, (110, 80, None, None, None, json.dumps({"call_status": "x", "call_type": 4242}), 0)),
+    ], monkeypatch)
+    assert lines == [
+        f"#1 {Model.fmt(1700000123456)}  call-event Events.Type=1 MessageType=NULL Direction=0 "  # 101
+        "CallType=n/a info.call_status=- info.call_type=- info.initiator=- MessageStatus=n/a "
+        "MessageFlag=n/a ClientFlag=NULL Duration=NULL",
+        f"#2 {Model.fmt(1700000123458)}  message Events.Type=0 MessageType=72 Direction=0 "     # 103
+        "CallType=n/a info.call_status=- info.call_type=- info.initiator=- MessageStatus=n/a "
+        "MessageFlag=n/a ClientFlag=4352 (bits 8,12) Duration=4242",
+        f"#3 {Model.fmt(1700000400000)}  message Events.Type=0 MessageType=80 Direction=0 "
+        "CallType=n/a info.call_status=str info.call_type=4242 info.initiator=- MessageStatus=n/a "
+        "MessageFlag=n/a ClientFlag=0 (bits -) Duration=NULL",
+    ]
+
+
+def test_calls_take_the_first_non_null_of_messages_and_events(monkeypatch):
+    ins = ("INSERT INTO Events (EventID, TimeStamp, Direction, Type, ChatID, ContactID, Token, Flag, "
+           "Info, Duration) VALUES (?,?,?,?,?,?,?,?,?,?)")
+    other = json.dumps({"desktop_info": {"call_status": 6}})
+    lines = _calls_out(OLD, [
+        (ins, (1, 1700000100000, 0, 0, 12, 7, 1, 0, CALLS_INFO, 7000)),   # Messages.Info/Duration NULL
+        (MSG, (1, 80, None, None, None, None, 0)),
+        (ins, (2, 1700000200000, 0, 0, 12, 7, 2, 0, CALLS_INFO, 7000)),   # Messages values win
+        (MSG, (2, 80, None, None, 3000, other, 0)),
+    ], monkeypatch, alter=("ALTER TABLE Events ADD COLUMN Info TEXT",
+                           "ALTER TABLE Events ADD COLUMN Duration INTEGER"))
+    assert "info.call_status=9 " in lines[0] and lines[0].endswith("Duration=7000")
+    assert "info.call_status=6 " in lines[1] and lines[1].endswith("Duration=3000")
+
+
+def test_calls_details(monkeypatch):
+    lines = _calls_out(NEW, [
+        (NEW_CALLS, (1, 1700000100000, 0, 0, 12, 7, 987654321, 80, None, 0, CALLS_INFO, 2, None, 0)),
+    ], monkeypatch, alter=NEW_STATUS, details=True)
+    assert lines[0].endswith('Duration=0 | EventID=1 ChatID=12 ts=1700000100000 '
+                             'chat="Alice Secret (+15550001234)"')
+
+
+def test_calls_print_no_private_data_without_details(monkeypatch):
+    out = "\n".join(_calls_out(NEW, [
+        (NEW_CALLS, (1, 1700000123456, 0, 0, 12, 7, 987654321, 80, "hello secret", 5000, CALLS_INFO,
+                     2, None, 0)),
+    ], monkeypatch, alter=NEW_STATUS))
+    for secret in SECRETS:
+        assert secret not in out, secret
+    assert "EventID" not in out and "ChatID" not in out
+
+
+def test_calls_empty_and_run_header(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "export.db"
+    no_calls = [r for r in OLD_ROWS if r[1][0] not in (101, 103)]      # drop the call and the type 72
+    _connect(OLD, no_calls, monkeypatch, db=str(path)).commit()
+    survey.run(db=str(path), list_calls=True, details=True)
+    out = capsys.readouterr().out
+    assert "do NOT paste" in out and "ids and chat names" in out and "(no call-like records)" in out
+
+
+def test_details_needs_calls():
+    try:
+        viber.cmd_survey(argparse.Namespace(db=None, calls=False, details=True))
+    except SystemExit as exc:
+        assert "--details" in str(exc)
+    else:
+        raise AssertionError("--details without --calls must stop")

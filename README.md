@@ -221,6 +221,7 @@ Rules a reader can rely on:
 | `open` | offline SQLCipher open of a copy | ❌ | ✅ |
 | `schema` | print the schema from memory | ✅ | ❌ |
 | `doctor` | environment check | — | — |
+| `survey` | what the export holds, structure only (safe to paste in an issue) | ❌ | ❌ |
 
 Examples of the auxiliary methods:
 ```bash
@@ -228,7 +229,23 @@ python viber.py carve                 # if Qt injection doesn't work on your ver
 python viber.py hookkey --write-env    # write the captured key into .env
 python viber.py open --method all      # older versions: open a copy with the key
 python viber.py schema                 # if the schema changed in a new version
+python viber.py survey                 # tables, columns, codes and Info keys - no data
+python viber.py survey --calls         # your calls with date, time and codes - read locally
+python viber.py survey --calls --details   # ... plus EventID, ChatID, chat name, ms timestamp
 ```
+
+`survey` prints only table and column names, counts, small integer codes, flag bits and
+JSON key names with value types: no text, names, numbers, ids, tokens, timestamps or
+paths, so its output can be shared to report how your Viber version stores things.
+`survey --calls` is different: it lists every call-like record with its **local date and
+time**, so you can find each call in Viber and see what it shows. Two kinds are listed:
+messages of Viber types 72 and 80 (`message`), and the events the JSON export already
+treats as calls (`call-event`: `Events.Type` 1 with no message row). Each line gives the
+codes exactly as stored: `Events.Type`, the message type, `Direction`, `CallType`,
+`Info.desktop_info` `call_status` / `call_type` / `initiator`, `MessageStatus`,
+`MessageFlag` and `ClientFlag` (value and set bits) and `Duration`; `n/a` means your
+Viber version has no such column. `--details` adds the event and chat ids, the chat's
+name and the millisecond timestamp. It is for you to read; don't paste it anywhere.
 
 ## 🔄 What if I close or update Viber?
 
@@ -261,6 +278,7 @@ viberkit/           # per-method logic
   frida_hookkey.py    key capture
   sqlcipher_open.py   offline opening
   frida_schema.py     schema from memory
+  survey.py           structure-only survey of the export (+ --calls listing)
 tests/              # pytest: enrichment logic + the JSON export (synthetic data only)
 export/             # your data (gitignored, empty in the repo)
 attic/              # research notes + a probe tool (reference)
