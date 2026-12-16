@@ -176,3 +176,69 @@ def test_nothing_private_is_printed(monkeypatch):
     for line in id_lines:
         assert "7=" not in line and "12=" not in line, line
         assert ">0=" in line, line
+
+
+# ---- survey --calls: one line per type-72 / type-80 message, codes only -------------
+
+CALLS_INFO = json.dumps({"desktop_info": {"call_status": 9, "call_type": 1, "initiator": False,
+                                          "hasForwardIndication": False, "peer": "+15550009999"}})
+
+
+def _calls_out(script, rows, monkeypatch, alter=()):
+    con = _connect(script, [], monkeypatch)
+    for sql in alter:
+        con.execute(sql)
+    for sql, args in rows:
+        con.execute(sql, args)
+    lines = []
+    survey.calls(con, emit=lines.append)
+    return lines
+
+
+def test_calls_new_layout(monkeypatch):
+    ins = ("INSERT INTO Events (EventID, TimeStamp, Direction, Type, ChatID, ContactID, Token, "
+           "MessageType, Body, Duration, Info, MessageStatus, MessageFlag) "
+           "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)")
+    lines = _calls_out(NEW, [
+        (ins, (3, 1700000300000, 1, 0, 12, 7, 987654323, 72, None, 5000, None, 129, 4096)),
+        (ins, (1, 1700000100000, 0, 0, 12, 7, 987654321, 80, None, 0, CALLS_INFO, None, 0)),
+        (ins, (2, 1700000200000, 1, 0, 12, 7, 987654322, 1, "hello secret", 0, None, 2, 0)),
+    ], monkeypatch, alter=("ALTER TABLE Events ADD COLUMN MessageStatus INTEGER",
+                           "ALTER TABLE Events ADD COLUMN MessageFlag INTEGER"))
+    assert lines == [
+        f"#1 {Model.fmt(1700000100000)}  MessageType=80 Direction=0 call_status=9 call_type=1 "
+        "initiator=false MessageStatus=NULL MessageFlag bits=- Duration=0",
+        f"#2 {Model.fmt(1700000300000)}  MessageType=72 Direction=1 call_status=- call_type=- "
+        "initiator=- MessageStatus=129 MessageFlag bits=12 Duration=>0",
+    ]
+
+
+def test_calls_old_layout_without_status_columns(monkeypatch):
+    lines = _calls_out(OLD, OLD_ROWS + [
+        (EV, (110, 1700000400000, 0, 0, 12, 7, 987654330, 0)),
+        (MSG, (110, 80, None, None, None, json.dumps({"call_status": "x", "call_type": 4242}), 0)),
+    ], monkeypatch)
+    assert lines == [
+        f"#1 {Model.fmt(1700000123458)}  MessageType=72 Direction=0 call_status=- "      # event 103
+        "call_type=- initiator=- MessageStatus=n/a MessageFlag bits=n/a Duration=>0",
+        f"#2 {Model.fmt(1700000400000)}  MessageType=80 Direction=0 call_status=str "
+        "call_type=int(large) initiator=- MessageStatus=n/a MessageFlag bits=n/a Duration=NULL"]
+
+
+def test_calls_prints_no_private_data(monkeypatch):
+    ins = ("INSERT INTO Events (EventID, TimeStamp, Direction, Type, ChatID, ContactID, Token, "
+           "MessageType, Body, Duration, Info) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
+    out = "\n".join(_calls_out(NEW, [
+        (ins, (1, 1700000123456, 0, 0, 12, 7, 987654321, 80, "hello secret", 4242, CALLS_INFO)),
+    ], monkeypatch))
+    for secret in SECRETS:
+        assert secret not in out, secret
+
+
+def test_calls_empty_and_run_header(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "export.db"
+    no_calls = [r for r in OLD_ROWS if r[1][0] != 103]          # drop event 103 (type 72)
+    _connect(OLD, no_calls, monkeypatch, db=str(path)).commit()
+    survey.run(db=str(path), list_calls=True)
+    out = capsys.readouterr().out
+    assert "do NOT paste" in out and "(no messages of type 72,80)" in out

@@ -63,6 +63,11 @@ PROFILED = (CALL, PLACEHOLDER, NO_MESSAGE)
 # The fields of the joint distribution: a label and the column it is read from.
 JOINT_FIELDS = ("Events.Type", "Messages.Type", "Direction", "CallType", "ClientFlag",
                 "Duration", "Info")
+# Message types `survey --calls` lists. The survey of a real 29.5+ database found
+# these two among the '[system message]' rows; type 80 carries
+# Info.desktop_info.call_status / call_type. What each code means is not yet
+# established: the listing exists to find out, by looking the calls up in Viber.
+CALL_LISTING_TYPES = (72, 80)
 
 
 def _is_int(value):
@@ -352,12 +357,101 @@ def survey(con, emit=print):
         profile.emit(emit)
 
 
-def run(db=None):
+def _col(have, *candidates):
+    """The first of the "alias.column" candidates whose column exists, else NULL."""
+    for cand in candidates:
+        alias, name = cand.split(".")
+        if name in have[alias]:
+            return cand
+    return "NULL"
+
+
+def _info_code(info, key):
+    """A desktop_info value as it may be printed: a small integer, true/false,
+    '-' when absent, or only the type of anything else."""
+    sub = info.get("desktop_info")
+    if isinstance(sub, dict) and key in sub:
+        value = sub[key]
+    elif key in info:
+        value = info[key]
+    else:
+        return "-"
+    if isinstance(value, bool):
+        return str(value).lower()
+    if _is_int(value) and -CODE_LIMIT < value < CODE_LIMIT:
+        return str(value)
+    return _json_type(value).split(":")[0]
+
+
+def _bits(value):
+    """The set bits of a flag value ("12" or "3,12"), '-' for none."""
+    if value is None or value == 0:
+        return "-"
+    if not _is_int(value) or value < 0:
+        return code(value)
+    return ",".join(str(b) for b in range(value.bit_length()) if value >> b & 1)
+
+
+def calls(con, emit=print):
+    """List every message of a type in CALL_LISTING_TYPES, one line each, in
+    order: an index, the local date and time, and its codes only.
+
+    For the owner to read locally and match against what Viber for desktop
+    shows: unlike the survey, it prints dates and times, so it is not for
+    pasting. No text, name, number, id, token or path is printed.
+    """
+    ev = {r[1] for r in con.execute("PRAGMA main.table_info(Events)")}
+    msg = {r[1] for r in con.execute("PRAGMA main.table_info(Messages)")}
+    have = {"e": ev, "m": msg}
+    if msg:      # pre-29.5: message columns in a Messages table
+        source, mtype = "Events e JOIN Messages m ON m.EventID=e.EventID", "m.Type"
+    elif "MessageType" in ev:
+        source, mtype = "Events e", "e.MessageType"
+    else:
+        emit("(no message type column: neither Messages.Type nor Events.MessageType)")
+        return
+    cols = {
+        "type": mtype,
+        "dir": _col(have, "e.Direction"),
+        "info": _col(have, "m.Info", "e.Info"),
+        "status": _col(have, "m.MessageStatus", "e.MessageStatus"),
+        "flag": _col(have, "m.MessageFlag", "e.MessageFlag"),
+        "dur": _col(have, "m.Duration", "e.Duration"),
+    }
+    order = "e.TimeStamp, e.SortOrder, e.EventID" if "SortOrder" in ev else "e.TimeStamp, e.EventID"
+    types = ",".join(str(t) for t in CALL_LISTING_TYPES)
+    query = (f"SELECT e.TimeStamp AS ts, {', '.join(f'{c} AS {k}' for k, c in cols.items())} "
+             f"FROM {source} WHERE {mtype} IN ({types}) ORDER BY {order}")
+    def shown(key, fmt, value):
+        return fmt(value) if cols[key] != "NULL" else "n/a"
+
+    n = 0
+    for n, r in enumerate(con.execute(query), 1):
+        v = dict(zip(["ts"] + list(cols), r))
+        info = enrich.parse_info(v["info"])
+        emit(f"#{n} {Model.fmt(v['ts'])}  MessageType={code(v['type'])} "
+             f"Direction={shown('dir', code, v['dir'])} "
+             f"call_status={_info_code(info, 'call_status')} "
+             f"call_type={_info_code(info, 'call_type')} "
+             f"initiator={_info_code(info, 'initiator')} "
+             f"MessageStatus={shown('status', code, v['status'])} "
+             f"MessageFlag bits={shown('flag', _bits, v['flag'])} "
+             f"Duration={shown('dur', sign_bucket, v['dur'])}")
+    if not n:
+        emit(f"(no messages of type {types})")
+
+
+def run(db=None, list_calls=False):
     db = require_db(db)
     con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
     try:
-        print("# viberpc-export survey: structure only (no text, names, numbers, ids,")
-        print("# tokens, timestamps or paths). Safe to paste.")
-        survey(con)
+        if list_calls:
+            print("# viberpc-export survey --calls: dates and times of your calls, with codes only.")
+            print("# Read it locally to look the calls up in Viber; do NOT paste it anywhere.")
+            calls(con)
+        else:
+            print("# viberpc-export survey: structure only (no text, names, numbers, ids,")
+            print("# tokens, timestamps or paths). Safe to paste.")
+            survey(con)
     finally:
         con.close()
