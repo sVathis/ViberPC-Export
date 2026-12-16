@@ -1,8 +1,10 @@
 """The survey must describe structure and never print the data itself. Synthetic data only."""
+import inspect
 import json
 import sqlite3
 
 from viberkit import config, survey
+from viberkit.model import Model
 
 # Values that must never appear in the output: names, numbers, ids, tokens,
 # timestamps, paths and message text.
@@ -42,59 +44,126 @@ CALL_INFO = json.dumps({"call": {"video": True, "duration": 1700000123456, "type
                                  "peer": "+15550009999", "note": "hello secret"},
                         "members": {"987654321": 1, "secret.example": 2}})
 
+EV = "INSERT INTO Events VALUES (?,?,?,?,?,?,?,?)"
+MSG = "INSERT INTO Messages VALUES (?,?,?,?,?,?,?)"
+NEW_EV = ("INSERT INTO Events (EventID, TimeStamp, Direction, Type, ChatID, ContactID, Token, "
+          "MessageType, Body, Duration, Info, CallType) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)")
 
-def _out(script, rows, monkeypatch):
+OLD_ROWS = [
+    (EV, (101, 1700000123456, 0, 1, 12, 7, 987654321, 4242)),            # a call event
+    (EV, (102, 1700000123457, 1, 0, 12, 7, 987654322, 2)),
+    (MSG, (102, 1, "hello secret", None, 0, None, 0)),                    # text
+    (EV, (103, 1700000123458, 0, 0, 12, 7, 987654323, 0)),
+    (MSG, (103, 72, None, None, 4242, CALL_INFO, 4352)),                  # unknown, no body
+    (EV, (104, 1700000123459, 0, 0, 12, 7, 987654324, 0)),
+    (MSG, (104, 11, None, "C:\\Users\\secret\\a.pdf", None, None, 0)),   # file
+]
+
+
+def _connect(script, rows, monkeypatch, db=":memory:"):
     monkeypatch.setattr(config, "self_number", lambda: None)
-    con = sqlite3.connect(":memory:")
+    con = sqlite3.connect(db)
     con.executescript(script)
     for sql, args in rows:
         con.execute(sql, args)
+    return con
+
+
+def _out(script, rows, monkeypatch):
     lines = []
-    survey.survey(con, emit=lines.append)
+    survey.survey(_connect(script, rows, monkeypatch), emit=lines.append)
     return "\n".join(lines)
 
 
-def _old(monkeypatch):
-    ev = "INSERT INTO Events VALUES (?,?,?,?,?,?,?,?)"
-    msg = "INSERT INTO Messages VALUES (?,?,?,?,?,?,?)"
-    return _out(OLD, [
-        (ev, (101, 1700000123456, 0, 1, 12, 7, 987654321, 4242)),            # a call event
-        (ev, (102, 1700000123457, 1, 0, 12, 7, 987654322, 2)),
-        (msg, (102, 1, "hello secret", None, 0, None, 0)),                    # text
-        (ev, (103, 1700000123458, 0, 0, 12, 7, 987654323, 0)),
-        (msg, (103, 72, None, None, 4242, CALL_INFO, 4352)),                  # unknown, no body
-        (ev, (104, 1700000123459, 0, 0, 12, 7, 987654324, 0)),
-        (msg, (104, 11, None, "C:\\Users\\secret\\a.pdf", None, None, 0)),   # file
-    ], monkeypatch)
+def _old(monkeypatch, extra=()):
+    return _out(OLD, OLD_ROWS + list(extra), monkeypatch)
 
 
 def test_old_layout_sections(monkeypatch):
     out = _old(monkeypatch)
     assert "Events (4): EventID, TimeStamp, Direction, Type, ChatID, ContactID, Token, Flag" in out
-    assert "Events.Type=1  no message: 1" in out
+    assert f"{survey.CALL}: 1" in out and f"{survey.PLACEHOLDER}: 1" in out
+    assert f"{survey.MESSAGE}: 2" in out and f"{survey.NO_MESSAGE}: 0" in out
     assert "e.Type: 1=1" in out
     assert "Messages.Type=72  system: 1" in out and "Messages.Type=11  file: 1" in out
-    assert ("Messages.Type=72 Events.Type=0 Direction=0 ClientFlag=>=1000 Duration=>0 "
-            "Info=present: 1") in out
     assert "m.ClientFlag: >=1000=1  | bits set: 8=1  12=1" in out
     assert "call.video: bool:true=1" in out and "call.type: int:3=1" in out
     assert "call.duration: int(large)=1" in out and "call.peer: str=1" in out
     assert "members.<key>: int:1=1  int:2=1" in out
 
 
-def test_new_layout_with_calltype_and_reactions(monkeypatch):
-    ins = "INSERT INTO Events (EventID, TimeStamp, Direction, Type, ChatID, ContactID, Token, " \
-          "MessageType, Body, Duration, Info, CallType) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)"
+def test_joint_distribution_old_layout_has_no_calltype(monkeypatch):
+    out = _old(monkeypatch)
+    call = out.index(f"-- {survey.CALL}")
+    placeholder = out.index(f"-- {survey.PLACEHOLDER}")
+    assert ("Events.Type=1 Messages.Type=NULL Direction=0 CallType=n/a ClientFlag=NULL "
+            "Duration=NULL Info=absent: 1") in out[call:placeholder]
+    assert ("Events.Type=0 Messages.Type=72 Direction=0 CallType=n/a ClientFlag=>=1000 "
+            "Duration=>0 Info=present: 1") in out[placeholder:]
+
+
+def test_joint_distribution_new_layout_includes_calltype(monkeypatch):
     out = _out(NEW, [
-        (ins, (1, 1700000123456, 0, 1, 12, 7, 987654321, None, None, 4242, CALL_INFO, 2)),
-        (ins, (2, 1700000123457, 1, 0, 12, 7, 987654322, 1, "hello secret", 0, None, None)),
+        (NEW_EV, (1, 1700000123456, 0, 1, 12, 7, 987654321, None, None, 4242, CALL_INFO, 2)),
+        (NEW_EV, (2, 1700000123457, 1, 0, 12, 7, 987654322, 1, "hello secret", 0, None, None)),
+        (NEW_EV, (3, 1700000123458, 0, 0, 12, 7, 987654323, 72, None, 0, None, 5)),
         ("INSERT INTO Reactions VALUES (?,?,?,?,?,?)", (5, 12, 987654322, 7, "2", 1700000123458)),
     ], monkeypatch)
-    assert "Events.Type=1  no message: 1" in out and "Events.Type=0  message: 1" in out
+    call = out.index(f"-- {survey.CALL}")
+    placeholder = out.index(f"-- {survey.PLACEHOLDER}")
+    assert ("Events.Type=1 Messages.Type=NULL Direction=0 CallType=2 ClientFlag=n/a "
+            "Duration=>0 Info=present: 1") in out[call:placeholder]
+    assert ("Events.Type=0 Messages.Type=72 Direction=0 CallType=5 ClientFlag=n/a "
+            "Duration=0 Info=absent: 1") in out[placeholder:]
     assert "e.CallType: 2=1" in out and "e.Duration: >0=1" in out
     assert "JSON in e.Info:" in out and "call.video: bool:true=1" in out
-    assert "== 4. Reactions (1 rows): every column ==" in out
+    assert "== 6. Reactions (1 rows): every column ==" in out
     assert "ReactionType: text=1" in out
+
+
+def test_categories_follow_the_json_export(monkeypatch):
+    edit = json.dumps({"edit": {"token": 987654322}})        # an edit of message 102
+    reaction = json.dumps({"1on1reactions": {"reaction": 2}})
+    out = _old(monkeypatch, [
+        (EV, (105, 1700000123460, 0, 2, 12, 7, 987654325, 0)),            # no message, not a call
+        (EV, (106, 1700000123461, 1, 0, 12, 7, 987654326, 0)),
+        (MSG, (106, 1, "hello secret!", None, 0, edit, 256)),             # dropped edit history
+        (EV, (107, 1700000123462, 0, 0, 12, 7, 987654327, 0)),
+        (MSG, (107, 0, None, None, 0, reaction, 0)),                      # reaction record
+    ])
+    for cat, n in ((survey.CALL, 1), (survey.PLACEHOLDER, 1), (survey.MESSAGE, 2),
+                   (survey.REACTION, 1), (survey.EDIT_HISTORY, 1), (survey.NO_MESSAGE, 1)):
+        assert f"  {cat}: {n}\n" in out + "\n", cat
+    no_msg = out.index(f"== 5. Every column: {survey.NO_MESSAGE} (1) ==")
+    assert "e.Type: 2=1" in out[no_msg:]
+
+
+def test_json_found_however_late_in_a_column():
+    profile = survey.Profile()
+    for _ in range(600):
+        profile.add({"e.Extra": "plain"})
+    profile.add({"e.Extra": json.dumps({"call": {"video": False}})})
+    lines = []
+    profile.emit(lines.append)
+    assert "  JSON in e.Extra:" in lines and "    call.video: bool:false=1" in lines
+
+
+def test_rows_are_streamed(monkeypatch):
+    con = _connect(OLD, OLD_ROWS, monkeypatch)
+    rows = survey._joined_rows(Model(con))  # pylint: disable=protected-access
+    assert inspect.isgenerator(rows)
+    assert next(rows)["e.EventID"] == 101
+
+
+def test_run_reads_the_file_read_only(tmp_path, monkeypatch, capsys):
+    path = tmp_path / "export db #1.db"                     # a space and '#' in the path
+    _connect(OLD, OLD_ROWS, monkeypatch, db=str(path)).commit()
+    before = path.read_bytes()
+    survey.run(db=str(path))
+    out = capsys.readouterr().out
+    assert "Safe to paste" in out and f"{survey.CALL}: 1" in out
+    assert path.read_bytes() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
 
 
 def test_nothing_private_is_printed(monkeypatch):

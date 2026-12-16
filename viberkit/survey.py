@@ -19,13 +19,20 @@ No text, name, number, contact or chat id, token, timestamp or path is ever
 printed. The survey exists to find out which columns and Info keys describe
 calls (see enrich.py), and works on both the pre-29.5 layout (a Messages
 table) and the 29.5+ layout (message columns merged into Events).
+
+Every event is put in the category the JSON export (build_json) gives it:
+a call, a "[system message]" placeholder, another message, a reaction
+record, an edit-history record that is left out, or an event without a
+message row that is left out. The database is read row by row; only counts
+are kept in memory.
 """
 import json
 import re
 import sqlite3
 from collections import Counter, defaultdict
+from pathlib import Path
 
-from . import enrich
+from . import build_json, enrich
 from .model import MESSAGE_COLS, Model, require_db
 
 # Integers of this size or more are never printed (ids, timestamps, tokens).
@@ -43,9 +50,27 @@ DURATION_NAME = re.compile(r"duration", re.I)
 SAFE_KEY = re.compile(r"^(?!\d{4,}$)[A-Za-z0-9_\-]{1,40}$")
 MAX_JSON_DEPTH = 6
 
+# Event categories, in the order they are printed: what build_json does with the event.
+CALL = "call (exported as kind call)"
+PLACEHOLDER = "system-message placeholder (exported as kind system, '[system message]')"
+MESSAGE = "other message (exported)"
+REACTION = "reaction record (exported in reactionEvents)"
+EDIT_HISTORY = "edit-history record (left out)"
+NO_MESSAGE = "event without a message row, not a call (left out)"
+CATEGORIES = (CALL, PLACEHOLDER, MESSAGE, REACTION, EDIT_HISTORY, NO_MESSAGE)
+# Categories whose every column is profiled (the ones that may hold calls).
+PROFILED = (CALL, PLACEHOLDER, NO_MESSAGE)
+# The fields of the joint distribution: a label and the column it is read from.
+JOINT_FIELDS = ("Events.Type", "Messages.Type", "Direction", "CallType", "ClientFlag",
+                "Duration", "Info")
+
 
 def _is_int(value):
     return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _is_code(key):
+    return key.lstrip("-").isdigit()
 
 
 def code(value):
@@ -77,29 +102,8 @@ def sign_bucket(value):
 def _counts(counter):
     def order(item):
         key = item[0]
-        return (0, int(key)) if key.lstrip("-").isdigit() else (1, key)
+        return (0, int(key)) if _is_code(key) else (1, key)
     return "  ".join(f"{k}={n}" for k, n in sorted(counter.items(), key=order))
-
-
-def profile_column(name, values):
-    """One line describing a column's values without printing any of them."""
-    if OPAQUE_NAME.search(name) or DURATION_NAME.search(name):
-        return f"{name}: {_counts(Counter(sign_bucket(v) for v in values))}"
-    small = Counter(code(v) for v in values)
-    distinct = [k for k in small if k.lstrip("-").isdigit()]
-    if len(distinct) > MAX_CODES:
-        line = f"{name}: (more than {MAX_CODES} distinct values) " + \
-               _counts(Counter(sign_bucket(v) for v in values))
-    else:
-        line = f"{name}: {_counts(small)}"
-    if FLAG_NAME.search(name):
-        bits = Counter()
-        for v in values:
-            if _is_int(v) and v > 0:
-                bits.update(b for b in range(63) if v >> b & 1)
-        if bits:
-            line += "  | bits set: " + _counts(Counter({str(b): n for b, n in bits.items()}))
-    return line
 
 
 def _json_type(value):
@@ -131,33 +135,77 @@ def _walk(value, path, out, depth=0):
             _walk(sub, f"{path}[]", out, depth + 1)
 
 
-def json_paths(raw_values):
-    """{key path: Counter(type label)} over the JSON objects among raw_values,
-    and the number of values that were present but not a JSON object."""
-    out = defaultdict(Counter)
-    other = 0
-    for raw in raw_values:
-        if raw in (None, ""):
-            continue
-        try:
-            val = json.loads(raw)
-        except (TypeError, ValueError):
-            other += 1
-            continue
-        if not isinstance(val, dict):
-            other += 1
-            continue
-        _walk(val, "", out)
-    return out, other
+class ColumnStats:
+    """Running counts for one column: buckets, small codes, flag bits, JSON key paths."""
+
+    def __init__(self, name):
+        self.name = name
+        self.opaque = bool(OPAQUE_NAME.search(name) or DURATION_NAME.search(name))
+        self.flag = bool(FLAG_NAME.search(name))
+        self.buckets, self.codes, self.bits = Counter(), Counter(), Counter()
+        self.json = defaultdict(Counter)
+        self.not_object = 0
+
+    def add(self, value):
+        self.buckets[sign_bucket(value)] += 1
+        self.codes[code(value)] += 1
+        if self.flag and _is_int(value) and value > 0:
+            self.bits.update(str(b) for b in range(value.bit_length()) if value >> b & 1)
+        # Every value that may be JSON is looked at, however late in the table.
+        if isinstance(value, str) and value.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(value)
+            except ValueError:
+                return
+            if isinstance(parsed, dict):
+                _walk(parsed, "", self.json)
+            else:
+                self.not_object += 1
+
+    def line(self):
+        """One line describing the column's values without printing any of them."""
+        if self.opaque:
+            out = f"{self.name}: {_counts(self.buckets)}"
+        elif sum(1 for k in self.codes if _is_code(k)) > MAX_CODES:
+            out = f"{self.name}: (more than {MAX_CODES} distinct values) {_counts(self.buckets)}"
+        else:
+            out = f"{self.name}: {_counts(self.codes)}"
+        if self.bits:
+            out += "  | bits set: " + _counts(self.bits)
+        return out
+
+    def json_lines(self):
+        if not self.json:
+            return []
+        head = f"JSON in {self.name}:"
+        if self.not_object:
+            head += f"  ({self.not_object} JSON values that are not an object)"
+        return [head] + [f"  {path}: {_counts(self.json[path])}" for path in sorted(self.json)]
 
 
-def _print_json(label, raw_values, emit):
-    paths, other = json_paths(raw_values)
-    if not paths and not other:
-        return
-    emit(f"  JSON in {label}:" + (f"  ({other} values that are not a JSON object)" if other else ""))
-    for path in sorted(paths):
-        emit(f"    {path}: {_counts(paths[path])}")
+class Profile:
+    """ColumnStats for every column of a stream of rows (dicts)."""
+
+    def __init__(self):
+        self.rows = 0
+        self.columns = {}
+
+    def add(self, row):
+        self.rows += 1
+        for name, value in row.items():
+            if name not in self.columns:
+                self.columns[name] = ColumnStats(name)
+            self.columns[name].add(value)
+
+    def emit(self, emit, indent="  "):
+        if not self.rows:
+            emit(f"{indent}(no rows)")
+            return
+        for stats in self.columns.values():
+            emit(indent + stats.line())
+        for stats in self.columns.values():
+            for line in stats.json_lines():
+                emit(indent + line)
 
 
 def _tables(con):
@@ -169,38 +217,81 @@ def _columns(con, table):
     return [r[1] for r in con.execute(f'PRAGMA main.table_info("{table}")')]
 
 
+def _dropped_edit_history(model):
+    """EventIDs of the edit-history records build_json leaves out (same rules)."""
+    token_ids = build_json.token_index(dict(r) for r in model.events(include_empty=True))
+    history = {}
+    for r in model.events(include_empty=True):
+        tok = enrich.edit_history_token(dict(r))
+        if tok:
+            history[r["EventID"]] = tok
+    redirect, _ = build_json.edit_redirects(history, token_ids)
+    return set(redirect)
+
+
 def _joined_rows(model):
-    """Every Events row with its Messages row (if any), as dicts whose keys are
-    prefixed "e." / "m."; on 29.5+ "m." is the compat view over Events."""
+    """Stream every Events row with its Messages row (if any) as dicts whose keys
+    are prefixed "e." / "m."; on 29.5+ "m." is the compat view over Events."""
     ev = _columns(model.con, "Events")
     msg = [r[1] for r in model.con.execute("PRAGMA table_info(Messages)")]
     sel = [f'e."{c}" AS "e.{c}"' for c in ev] + [f'm."{c}" AS "m.{c}"' for c in msg]
     if not msg:
         sel.append('NULL AS "m.EventID"')
     join = "LEFT JOIN Messages m ON m.EventID=e.EventID" if msg else ""
-    cur = model.con.execute(f"SELECT {','.join(sel)} FROM Events e {join}")
-    return [dict(r) for r in cur]
+    for r in model.con.execute(f"SELECT {','.join(sel)} FROM Events e {join}"):
+        yield dict(r)
+
+
+def _pick(row, name):
+    """(available, value) of a column that may be in Messages or Events."""
+    keys = [k for k in (f"m.{name}", f"e.{name}") if k in row]
+    for key in keys:
+        if row[key] is not None:
+            return True, row[key]
+    return bool(keys), None
 
 
 def _message_row(row):
     """The plain dict enrich.describe() expects, from a prefixed joined row."""
-    out = {c: row.get(f"m.{c}") for c in MESSAGE_COLS}
-    if out["ClientFlag"] is None:
-        out["ClientFlag"] = row.get("e.ClientFlag")
+    out = {c: _pick(row, c)[1] if c == "ClientFlag" else row.get(f"m.{c}") for c in MESSAGE_COLS}
     out["lat"], out["lon"] = row.get("e.ContactLatitude"), row.get("e.ContactLongitude")
     return out
 
 
-def _profile_rows(rows, emit):
-    if not rows:
-        emit("  (no rows)")
-        return
-    for col in rows[0]:
-        emit("  " + profile_column(col, [r[col] for r in rows]))
-    for col in rows[0]:
-        if col.split(".")[-1] in ("Info", "Body") or any(
-                isinstance(r[col], str) and r[col].lstrip().startswith("{") for r in rows[:500]):
-            _print_json(col, [r[col] for r in rows], emit)
+def categorize(row, dropped):
+    """(category, describe() kind or None) of a prefixed joined row, as build_json sees it."""
+    if row["m.EventID"] is None:
+        etype = row.get("e.Type")
+        return (CALL if etype in build_json.CALL_EVENT_TYPES else NO_MESSAGE), None
+    if row["e.EventID"] in dropped:
+        return EDIT_HISTORY, None
+    desc = enrich.describe(_message_row(row))
+    if desc["kind"] == "reaction":
+        return REACTION, desc["kind"]
+    if desc["kind"] == "system" and desc["text"] == "[system message]":
+        return PLACEHOLDER, desc["kind"]
+    return MESSAGE, desc["kind"]
+
+
+def joint_key(row):
+    """The joint distribution's group key of a row; n/a for a column the layout lacks."""
+    values = {"Events.Type": (True, row.get("e.Type")),
+              "Messages.Type": (True, row.get("m.Type")),
+              "Direction": (True, row.get("e.Direction"))}
+    for name in ("CallType", "ClientFlag", "Duration", "Info"):
+        values[name] = _pick(row, name)
+    key = []
+    for label in JOINT_FIELDS:
+        available, value = values[label]
+        if not available:
+            key.append("n/a")
+        elif label == "Duration":
+            key.append(sign_bucket(value))
+        elif label == "Info":
+            key.append("present" if value not in (None, "") else "absent")
+        else:
+            key.append(code(value))
+    return tuple(key)
 
 
 def survey(con, emit=print):
@@ -211,64 +302,59 @@ def survey(con, emit=print):
         emit(f"{table} ({count}): {', '.join(_columns(con, table))}")
 
     model = Model(con)
-    rows = _joined_rows(model)
-    has_msg = [r for r in rows if r["m.EventID"] is not None]
-    no_msg = [r for r in rows if r["m.EventID"] is None]
+    dropped = _dropped_edit_history(model)
+    totals, joint, kinds = Counter(), Counter(), Counter()
+    profiles = {cat: Profile() for cat in PROFILED}
+    for row in _joined_rows(model):
+        cat, kind = categorize(row, dropped)
+        totals[cat] += 1
+        joint[(cat,) + joint_key(row)] += 1
+        if kind is not None:
+            kinds[(code(row.get("m.Type")), kind)] += 1
+        if cat in profiles:
+            prefix = ("e.",) if cat in (CALL, NO_MESSAGE) else ("e.", "m.")
+            profiles[cat].add({k: v for k, v in row.items() if k.startswith(prefix)})
 
     emit("")
-    emit("== 2a. Events.Type by whether the event has a Messages row ==")
-    cross = Counter((code(r.get("e.Type")), "message" if r["m.EventID"] is not None else "no message")
-                    for r in rows)
-    for (etype, has), n in sorted(cross.items()):
-        emit(f"  Events.Type={etype}  {has}: {n}")
+    emit("== 2. Events by what the JSON export does with them ==")
+    for cat in CATEGORIES:
+        emit(f"  {cat}: {totals[cat]}")
 
     emit("")
-    emit(f"== 2b. Events rows with no Messages row ({len(no_msg)}): every column ==")
-    _profile_rows([{k: v for k, v in r.items() if k.startswith("e.")} for r in no_msg], emit)
-
-    kinds = Counter()
-    placeholder = []
-    for r in has_msg:
-        desc = enrich.describe(_message_row(r))
-        kinds[(code(r.get("m.Type")), desc["kind"])] += 1
-        if desc["kind"] == "system" and desc["text"] == "[system message]":
-            placeholder.append(r)
+    emit("== 3. Joint distribution, by category: " + " ".join(JOINT_FIELDS) +
+         " (n/a = no such column) ==")
+    for cat in CATEGORIES:
+        groups = sorted((key[1:], n) for key, n in joint.items() if key[0] == cat)
+        if not groups:
+            continue
+        emit(f"  -- {cat}")
+        for key, n in groups:
+            emit("    " + " ".join(f"{label}={v}" for label, v in zip(JOINT_FIELDS, key)) + f": {n}")
 
     emit("")
-    emit("== 3a. Messages.Type by the kind enrich.describe() gives ==")
+    emit("== 4. Messages.Type by the kind enrich.describe() gives ==")
     for (mtype, kind), n in sorted(kinds.items()):
         emit(f"  Messages.Type={mtype}  {kind}: {n}")
 
-    emit("")
-    emit(f"== 3b. '[system message]' rows ({len(placeholder)}) grouped by "
-         "Messages.Type, Events.Type, Direction, ClientFlag, Duration, Info ==")
-    groups = Counter()
-    for r in placeholder:
-        flag = r.get("m.ClientFlag", r.get("e.ClientFlag"))
-        info = r.get("m.Info") if r.get("m.Info") is not None else r.get("e.Info")
-        groups[(code(r.get("m.Type")), code(r.get("e.Type")), code(r.get("e.Direction")),
-                code(flag), sign_bucket(r.get("m.Duration")),
-                "present" if info not in (None, "") else "absent")] += 1
-    for (mtype, etype, direction, flag, dur, info), n in sorted(groups.items()):
-        emit(f"  Messages.Type={mtype} Events.Type={etype} Direction={direction} "
-             f"ClientFlag={flag} Duration={dur} Info={info}: {n}")
-
-    emit("")
-    emit(f"== 3c. '[system message]' rows ({len(placeholder)}): every column ==")
-    _profile_rows(placeholder, emit)
+    for cat in PROFILED:
+        emit("")
+        emit(f"== 5. Every column: {cat} ({profiles[cat].rows}) ==")
+        profiles[cat].emit(emit)
 
     for table in _tables(con):
         if table in ("Contact", "ChatInfo", "ChatRelation", "Events", "Messages"):
             continue
-        trows = [dict(r) for r in con.execute(f'SELECT * FROM main."{table}"')]
+        profile = Profile()
+        for r in con.execute(f'SELECT * FROM main."{table}"'):
+            profile.add(dict(r))
         emit("")
-        emit(f"== 4. {table} ({len(trows)} rows): every column ==")
-        _profile_rows(trows, emit)
+        emit(f"== 6. {table} ({profile.rows} rows): every column ==")
+        profile.emit(emit)
 
 
 def run(db=None):
     db = require_db(db)
-    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    con = sqlite3.connect(Path(db).resolve().as_uri() + "?mode=ro", uri=True)
     try:
         print("# viberpc-export survey: structure only (no text, names, numbers, ids,")
         print("# tokens, timestamps or paths). Safe to paste.")
