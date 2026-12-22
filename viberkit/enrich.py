@@ -12,9 +12,27 @@ Message Type codes (established from real data):
   4           sticker               -> StickerID
   5           location              -> Info.locationInfo.address + Events lat/lon
   10          contact card          -> Info.Name / PhoneNumber / ViberNumber
+  80          call                  -> Info.desktop_info (see call_details())
   other       system / rich / bot   -> Body when present, else a type tag
-An Events row with no Messages row at all is a call (Events.Type 1); see
-describe_event().
+An Events row with no Messages row at all is a call too (Events.Type 1); see
+describe_event(). Its Events columns say nothing more about it.
+
+Call codes of a Type 80 row (Viber 29.5+ desktop; established by looking calls
+up in Viber for desktop, one by one):
+  Info.desktop_info.call_status
+    9         incoming, answered on another of the owner's devices
+    6         incoming, missed
+    4         incoming, answered on this device; Duration (Events.Duration on
+              29.5+) is the connected time in SECONDS (29 shows as 0:29)
+    other     not established: nothing is said about direction or outcome
+  Info.desktop_info.call_type
+    1         video call
+    0         audio call
+    other     not established
+Direction is 0 on every call row, and Info.desktop_info.initiator appears only
+on recent rows (always false), so neither is used. Viber centres call bubbles,
+so a call has no side (no `outgoing`). Type 72 rows are not established yet and
+stay "[system message]".
 """
 import json
 import os
@@ -42,6 +60,20 @@ EDIT_HISTORY_FLAG = 256
 
 # Extensions Viber uses for playable audio (voice notes are .m4a).
 AUDIO_EXT = {".m4a", ".mp3", ".aac", ".ogg", ".opus", ".wav", ".amr"}
+
+# Messages.Type of a call record; its codes are in Info.desktop_info (see the
+# module docstring for how each was established).
+CALL_MESSAGE_TYPE = 80
+# call_status -> what it establishes about the call.
+CALL_STATUS = {
+    9: {"incoming": True, "answeredElsewhere": True},
+    6: {"incoming": True, "missed": True},
+    4: {"incoming": True},
+}
+# call_status of a call answered on this device: Duration is its connected time.
+CALL_STATUS_CONNECTED = 4
+# call_type -> video call or not.
+CALL_VIDEO = {1: True, 0: False}
 
 
 def is_voice(payload):
@@ -92,7 +124,7 @@ def describe(row):
 
     Returns a dict:
       kind       : text | image | video | voice | file | link | sticker |
-                   reaction | post | system | location | contact
+                   reaction | post | system | location | contact | call
       text       : one-line human summary (already includes filename/caption)
       caption    : optional text that accompanied a media item ('' if none)
       media_path : original on-disk path for media, or ''
@@ -105,6 +137,10 @@ def describe(row):
     sticker = row.get("StickerID")
     payload = (row.get("PayloadPath") or "").strip()
     thumb = (row.get("ThumbnailPath") or "").strip()
+
+    if mtype == CALL_MESSAGE_TYPE:
+        return {"kind": "call", "text": call_text(call_details(row)), "caption": "",
+                "media_path": "", "thumb_path": "", "url": ""}
 
     if sticker and str(sticker) not in ("0", ""):
         return {"kind": "sticker", "text": f"[Sticker #{sticker}]",
@@ -200,6 +236,60 @@ def describe_event(row):
                 "media_path": "", "thumb_path": "", "url": ""}
     return {"kind": "system", "text": "[system message]", "caption": "",
             "media_path": "", "thumb_path": "", "url": ""}
+
+
+def _small_int(value):
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def call_details(row):
+    """What a call message (Type 80) establishes about the call, or None for any
+    other row (including a call event without a Messages row).
+
+    Returns a dict with only the established keys, in this order: incoming,
+    video, missed, answeredElsewhere, durationMs (connected time; Viber stores
+    it in seconds). An empty dict means a call with no established details.
+    """
+    if row.get("Type") != CALL_MESSAGE_TYPE:
+        return None
+    desktop = parse_info(row.get("Info")).get("desktop_info")
+    desktop = desktop if isinstance(desktop, dict) else {}
+    status = _small_int(desktop.get("call_status"))
+    known = CALL_STATUS.get(status, {})
+    out = {}
+    if known.get("incoming"):
+        out["incoming"] = True
+    video = CALL_VIDEO.get(_small_int(desktop.get("call_type")))
+    if video is not None:
+        out["video"] = video
+    for key in ("missed", "answeredElsewhere"):
+        if known.get(key):
+            out[key] = True
+    if status == CALL_STATUS_CONNECTED:
+        try:
+            seconds = int(row.get("Duration") or 0)
+        except (TypeError, ValueError):
+            seconds = 0
+        if seconds > 0:
+            out["durationMs"] = seconds * 1000
+    return out
+
+
+def call_text(details):
+    """One-line summary of a call for the log / HTML views, from call_details()."""
+    details = details or {}
+    video = details.get("video")
+    parts = ["Video call" if video else "Audio call" if video is False else "Call"]
+    if details.get("incoming"):
+        parts.append("incoming")
+    if details.get("missed"):
+        parts.append("missed")
+    if details.get("answeredElsewhere"):
+        parts.append("answered on another device")
+    dur = _fmt_duration(details.get("durationMs"))
+    if dur:
+        parts.append(dur)
+    return "[" + ", ".join(parts) + "]"
 
 
 def media_duration_ms(row):

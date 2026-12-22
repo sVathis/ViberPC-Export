@@ -1,4 +1,6 @@
 """Unit tests for the pure enrichment helpers (no database needed)."""
+import json
+
 from viberkit import enrich
 from viberkit.model import clean
 
@@ -220,3 +222,49 @@ def test_reaction_record_details():
     taken_back = '{"1on1reactions":{"reaction":0,"reaction_v1":0}}'
     assert enrich.reaction_record(_row(Type=0, Info=taken_back)) == {"removed": True}
     assert enrich.reaction_record(_row(Type=0, Body="6253455409851423095")) == {}
+
+
+def _call(status=None, ctype=None, duration=0, **extra):
+    desktop = {k: v for k, v in (("call_status", status), ("call_type", ctype)) if v is not None}
+    desktop.update(extra)
+    return _row(Type=80, Duration=duration, Info=json.dumps({"desktop_info": desktop}))
+
+
+def test_call_answered_on_another_device():
+    row = _call(9, 1)
+    assert enrich.call_details(row) == {"incoming": True, "video": True, "answeredElsewhere": True}
+    assert enrich.describe(row) == {"kind": "call", "caption": "", "media_path": "", "thumb_path": "",
+                                    "url": "", "text": "[Video call, incoming, answered on another device]"}
+
+
+def test_call_missed():
+    row = _call(6, 0, initiator=False)
+    assert enrich.call_details(row) == {"incoming": True, "video": False, "missed": True}
+    assert enrich.describe(row)["text"] == "[Audio call, incoming, missed]"
+
+
+def test_call_answered_here_duration_is_seconds():
+    row = _call(4, 1, duration=29)
+    assert enrich.call_details(row) == {"incoming": True, "video": True, "durationMs": 29000}
+    assert enrich.describe(row)["text"] == "[Video call, incoming, 0:29]"
+    assert enrich.call_details(_call(4, 0, duration=0)) == {"incoming": True, "video": False}
+
+
+def test_call_duration_only_for_a_connected_call():
+    assert "durationMs" not in enrich.call_details(_call(9, 1, duration=40))
+    assert "durationMs" not in enrich.call_details(_call(6, 0, duration=40))
+
+
+def test_call_with_unknown_codes_says_nothing_more():
+    row = _call(3, 2, duration=12)
+    assert enrich.call_details(row) == {}
+    assert enrich.describe(row)["kind"] == "call" and enrich.describe(row)["text"] == "[Call]"
+    assert enrich.call_details(_row(Type=80)) == {}                     # no Info at all
+    assert enrich.call_details(_call(True, True)) == {}                 # booleans are no codes
+    assert enrich.call_details(_call("9", "1")) == {}                   # nor are strings
+
+
+def test_call_details_only_for_call_messages():
+    assert enrich.call_details(_row(Type=1, Body="hi")) is None
+    assert enrich.call_details({"etype": 1, "Type": None}) is None      # a call event: no details
+    assert enrich.describe(_row(Type=72))["text"] == "[system message]" # type 72 not established

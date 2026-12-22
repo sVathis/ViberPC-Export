@@ -64,9 +64,9 @@ PROFILED = (CALL, PLACEHOLDER, NO_MESSAGE)
 JOINT_FIELDS = ("Events.Type", "Messages.Type", "Direction", "CallType", "ClientFlag",
                 "Duration", "Info")
 # Message types `survey --calls` lists. The survey of a real 29.5+ database found
-# these two among the '[system message]' rows; type 80 carries
-# Info.desktop_info.call_status / call_type. What each code means is not yet
-# established: the listing exists to find out, by looking the calls up in Viber.
+# these two among the '[system message]' rows. Type 80 is a call, and the codes
+# established so far are in enrich.py; type 72 is not established yet. The
+# listing exists to find out more, by looking the records up in Viber.
 CALL_LISTING_TYPES = (72, 80)
 
 
@@ -273,6 +273,8 @@ def categorize(row, dropped):
     desc = enrich.describe(_message_row(row))
     if desc["kind"] == "reaction":
         return REACTION, desc["kind"]
+    if desc["kind"] == "call":                  # a call message (enrich.CALL_MESSAGE_TYPE)
+        return CALL, desc["kind"]
     if desc["kind"] == "system" and desc["text"] == "[system message]":
         return PLACEHOLDER, desc["kind"]
     return MESSAGE, desc["kind"]
@@ -317,7 +319,8 @@ def survey(con, emit=print):
         if kind is not None:
             kinds[(code(row.get("m.Type")), kind)] += 1
         if cat in profiles:
-            prefix = ("e.",) if cat in (CALL, NO_MESSAGE) else ("e.", "m.")
+            # an event without a message row has nothing in the m. columns
+            prefix = ("e.",) if row["m.EventID"] is None else ("e.", "m.")
             profiles[cat].add({k: v for k, v in row.items() if k.startswith(prefix)})
 
     emit("")

@@ -113,6 +113,30 @@
           "id": 117, "timestamp": 1700000960000, "authorId": 2, "outgoing": false,
           "kind": "voice",
           "media": {"status": "missing", "durationMs": 9000}
+        },
+        {
+          "id": 120, "timestamp": 1700001200000, "peerId": 2,
+          "kind": "call",
+          "call": {"incoming": true, "video": true, "answeredElsewhere": true}
+        },
+        {
+          "id": 121, "timestamp": 1700001260000, "peerId": 2,
+          "kind": "call",
+          "call": {"incoming": true, "video": false, "missed": true}
+        },
+        {
+          "id": 122, "timestamp": 1700001320000, "peerId": 2,
+          "kind": "call",
+          "call": {"incoming": true, "video": true, "durationMs": 29000}
+        },
+        {
+          "id": 123, "timestamp": 1700001380000, "peerId": 2,
+          "kind": "call",
+          "call": {"incoming": true, "video": false}
+        },
+        {
+          "id": 124, "timestamp": 1700001440000, "peerId": 2,
+          "kind": "call"
         }
       ],
       "reactionEvents": [
@@ -183,6 +207,11 @@
           "kind": "text",
           "text": "ok",
           "replyTo": {"text": "Me too!", "messageId": 203}
+        },
+        {
+          "id": 211, "timestamp": 1700001180000, "peerId": 3,
+          "kind": "call",
+          "call": {"incoming": true, "video": true, "missed": true}
         }
       ],
       "reactionEvents": []

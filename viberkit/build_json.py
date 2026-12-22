@@ -111,10 +111,14 @@ def _message(row, refs, selfids, media, edited_ids):
 
     msg = {"id": row["EventID"], "timestamp": row["ts"], "kind": kind}
     if kind == "call":
-        # The export has no reliable direction for a call (every one has Direction 0),
-        # so who started it is unknown: only the other party is named.
+        # Direction is 0 on every call, so it says nothing; Viber centres call
+        # bubbles, so a call has no `outgoing` either. Only the other party is
+        # named, plus what the call message establishes (enrich.call_details).
         if row["cid"]:
             msg["peerId"] = row["cid"]
+        call = enrich.call_details(row)
+        if call:
+            msg["call"] = call
     else:
         msg["authorId"] = row["cid"]
         msg["outgoing"] = row["dir"] == 1 or row["cid"] in selfids
@@ -282,7 +286,8 @@ def build(model, media=None, exported_at=None):
     # detected). Calls are left out: who their ContactID is for an outgoing
     # call is not established, and a wrong guess would turn a peer into "self".
     selfids = set(model.selfids) | {r["cid"] for r in rows
-                                    if r["Type"] is not None and r["dir"] == 1 and r["cid"]}
+                                    if r["Type"] not in (None, enrich.CALL_MESSAGE_TYPE)
+                                    and r["dir"] == 1 and r["cid"]}
 
     by_chat = {}
     for r in rows:
