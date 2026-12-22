@@ -38,6 +38,7 @@ justify-content:space-between;gap:8px}
 .msg{max-width:70%;margin:6px 0;padding:6px 10px;border-radius:10px;background:var(--in);
 clear:both;float:left;white-space:pre-wrap;word-wrap:break-word}
 .msg.out{float:right;background:var(--out)}
+.msg.call{float:none;display:table;margin:6px auto;text-align:center;color:var(--muted)}
 .msg .who{font-size:12px;color:var(--accent);font-weight:600;margin-bottom:2px}
 .msg .meta{font-size:11px;color:var(--muted);margin-top:3px;text-align:right}
 .msg .quote{border-left:3px solid var(--accent);padding:2px 8px;margin:2px 0 4px;
@@ -133,7 +134,8 @@ def run(db=None, out=None):
     for i, peer in enumerate(peers):
         parts.append(f'<div class="chat" id="chat{i}"><h2>{html.escape(peer)}</h2>')
         for m in chats[peer]:
-            cls = "msg out" if m["out"] else "msg"
+            # Viber centres calls: they have no side (see the JSON export)
+            cls = "msg call" if m["kind"] == "call" else "msg out" if m["out"] else "msg"
             parts.append(f'<div class="{cls}">')
             if m["is_group"] and not m["out"] and m["author"]:
                 parts.append(f'<div class="who">{html.escape(m["author"])}</div>')

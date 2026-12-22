@@ -116,6 +116,17 @@ def _synthetic_db():
     _add(con, 118, 1020000, 10, 1, 1, 0, etype=3, Body="6253459179658317583",
          Info=_info(**{"1on1reactions": {"reaction": 0, "reaction_v1": 0}, "quote": {"token": 9001}}))
     _add(con, 119, 1080000, 10, 2, 0, 0, etype=3, Body="6253455409851423095")
+    # call messages (Type 80): codes in Info.desktop_info, Duration in seconds
+    _add(con, 120, 1200000, 10, 2, 0, 80,                              # answered on another device
+         Info=_info(desktop_info={"call_status": 9, "call_type": 1}))
+    _add(con, 121, 1260000, 10, 2, 0, 80,                              # missed audio call
+         Info=_info(desktop_info={"call_status": 6, "call_type": 0, "initiator": False}))
+    _add(con, 122, 1320000, 10, 2, 0, 80, Duration=29,                 # answered here, 0:29
+         Info=_info(desktop_info={"call_status": 4, "call_type": 1}))
+    _add(con, 123, 1380000, 10, 2, 0, 80, Duration=0,                  # answered here, no length
+         Info=_info(desktop_info={"call_status": 4, "call_type": 0}))
+    _add(con, 124, 1440000, 10, 2, 0, 80, Duration=12,                 # unknown status and type
+         Info=_info(desktop_info={"call_status": 3, "call_type": 2}))
 
     # chat 20: a group (self is also listed as a member); one reply to a token that is not in the export
     _add(con, 201, 1000000, 20, 3, 0, 1, Body="Who is in?")
@@ -135,6 +146,8 @@ def _synthetic_db():
     _add(con, 209, 1160000, 20, 3, 0, 1, Body="first", so=1)
     # a reply to the edit-history record 205 (token 9105): it must point at message 203, which is exported
     _add(con, 210, 1170000, 20, 1, 1, 1, Body="ok", Info=_info(quote={"text": "Me too!", "token": 9105}))
+    # a call message with Direction 1 whose ContactID is a peer (Bob): must not make Bob "self"
+    _add(con, 211, 1180000, 20, 3, 1, 80, Info=_info(desktop_info={"call_status": 6, "call_type": 1}))
     # a quote of message 202 (token 9102) made from a different chat: no messageId is given
     _add(con, 302, 2060000, 30, 2, 0, 1, Body="cross-chat quote", Info=_info(quote={"token": 9102}))
 
@@ -276,6 +289,46 @@ def test_outgoing_call_does_not_make_a_peer_self(monkeypatch):
     assert msgs[201]["outgoing"] is False              # Bob's messages stay incoming
     assert msgs[204]["peerId"] == 3                    # the call names Bob, but not as its author
     assert "authorId" not in msgs[204] and "outgoing" not in msgs[204]
+
+
+def test_call_messages_carry_the_established_details(monkeypatch):
+    msgs = _messages(_build(monkeypatch))
+    assert msgs[120]["call"] == {"incoming": True, "video": True, "answeredElsewhere": True}
+    assert msgs[121]["call"] == {"incoming": True, "video": False, "missed": True}
+    assert msgs[122]["call"] == {"incoming": True, "video": True, "durationMs": 29000}   # 29 s
+    assert msgs[123]["call"] == {"incoming": True, "video": False}           # no length when 0
+    for eid in (120, 121, 122, 123, 124):
+        msg = msgs[eid]
+        assert msg["kind"] == "call" and msg["peerId"] == 2 and "text" not in msg
+        assert "authorId" not in msg and "outgoing" not in msg               # Viber centres calls
+
+
+def test_call_message_with_unknown_codes_has_no_details(monkeypatch):
+    assert _messages(_build(monkeypatch))[124] == {
+        "id": 124, "timestamp": 1700001440000, "kind": "call", "peerId": 2}
+
+
+def test_outgoing_call_message_does_not_make_a_peer_self(monkeypatch):
+    doc = _build(monkeypatch, self_number="")
+    assert doc["self"]["contactIds"] == [1]
+    assert _messages(doc)[211]["peerId"] == 3 and "outgoing" not in _messages(doc)[211]
+
+
+def test_unknown_message_type_keeps_the_placeholder(monkeypatch):
+    for mtype in (72, 81):
+        con = sqlite3.connect(":memory:")
+        con.executescript(SCHEMA)
+        con.execute("INSERT INTO Contact VALUES (2, 'Alice Example', '+10000000002', NULL)")
+        con.execute("INSERT INTO ChatInfo VALUES (10, NULL, 255)")
+        _add(con, 1, 0, 10, 2, 0, mtype, Info=_info(desktop_info={"call_status": 9, "call_type": 1}))
+        monkeypatch.setattr(config, "self_number", lambda: "")
+        model = Model(con)
+        try:
+            msg = _messages(build_json.build(model, {}, exported_at=EXPORTED_AT))[1]
+        finally:
+            model.close()
+        assert msg == {"id": 1, "timestamp": T0, "kind": "system", "text": "[system message]",
+                       "authorId": 2, "outgoing": False}, mtype
 
 
 def test_edit_history_record_is_dropped_and_its_message_flagged(monkeypatch):

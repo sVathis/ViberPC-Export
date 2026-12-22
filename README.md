@@ -146,7 +146,8 @@ is what the tests compare against.
       "replyTo": { "text": "…", "messageId": 101 },
       "edited": true, "forwarded": true,
       "reactions": { "others": { "<reactionId>": 2 }, "self": "…" },
-      "call":     { "durationMs": 0, "video": false, "missed": false },
+      "call":     { "incoming": true, "video": true, "missed": true,
+                    "answeredElsewhere": true, "durationMs": 29000 },   // only what is known
       "location": { "lat": 40.7128, "lon": -74.006 },
       "contact":  { "name": "…", "number": "…" } }],
     "reactionEvents": [{                       // chronological; Viber's reaction records, not chat messages
@@ -172,11 +173,23 @@ Rules a reader can rely on:
   `text` is given, so every `messageId` resolves to a message in the same `messages` list.
 - `reactions.others` maps Viber's reaction ids (`1` 👍, `2` ❤️, `3` 😂, `4` 😮, `5` 😢,
   `6` 😡, `7` 👎) to counts; a community "like count" is reported as reaction `1`.
-- `call` entries (Events with no message row) carry `kind: "call"` and `peerId` (the
-  `ContactID` of the other party) but **no `authorId` and no `outgoing`**: the export
-  records no reliable direction for calls (all of them have `Direction` 0), so who started
-  a call is unknown. There is no call duration or video flag either, so the `call` object
-  is not written yet.
+- `call` entries carry `kind: "call"` and `peerId` (the `ContactID` of the other party) but
+  **no `authorId` and no `outgoing`**: Viber shows call bubbles centred in the chat, and
+  `Direction` is 0 on every call, so it says nothing about who rang. A call is either a
+  call message (Viber message type 80) or, on older data, an event with no message row
+  (`Events.Type` 1). A call message also has a `call` object with only what Viber's data
+  establishes (from `Info.desktop_info`, checked call by call against Viber for desktop):
+  - `video`: `true` for a video call, `false` for an audio call (`call_type` 1 / 0);
+  - `incoming: true` with `answeredElsewhere: true`: an incoming call answered on another
+    of your devices (`call_status` 9);
+  - `incoming: true` with `missed: true`: an incoming call that was not answered (6);
+  - `incoming: true` alone: an incoming call answered on this device (4), with
+    `durationMs`, the connected time, when Viber recorded one (it stores seconds).
+
+  Any other code writes nothing: an unknown `call_status` gives no `incoming`, `missed`,
+  `answeredElsewhere` or `durationMs`, and an unknown `call_type` no `video`. A call with
+  nothing established, and every call event without a message row, has no `call` object.
+  Outgoing calls have not been identified yet, so `incoming: false` is never written.
 - `location.lat` / `lon` are degrees (Viber stores them ×1e7); the address, when known,
   is in `text`. They are omitted when Viber stored no coordinates.
 - `self.contactIds` lists every contact id that is you: the configured account, plus the
@@ -185,8 +198,8 @@ Rules a reader can rely on:
 - `text` and `caption` are kept exactly as stored, including leading/trailing whitespace
   and newlines.
 - Order within a chat is `TimeStamp`, then Viber's `SortOrder`, then `EventID`.
-- Only conversation items are written: calls (events without a message row) are kept, any
-  other event without a message row is left out. Technical **edit-history records**
+- Only conversation items are written: calls without a message row (`Events.Type` 1) are
+  kept, any other event without a message row is left out. Technical **edit-history records**
   (`Messages.ClientFlag` bit 256, carrying `Info.edit.token`) whose edited message is in the
   export are dropped and that message gets `"edited": true`; a record that is the only row
   for its message is kept.
